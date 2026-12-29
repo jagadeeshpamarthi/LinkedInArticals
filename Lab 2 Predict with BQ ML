@@ -1,0 +1,240 @@
+-- Lab 2: four machine learning models in BigQuery ML
+-- PJ Vibe, GCP Data Engineer hands-on labs
+-- Run one step at a time: select the query, then press Run.
+-- All data is made up. The BigQuery sandbox (no credit card) was enough in December 2026.
+-- Your model results may differ slightly from the video.
+
+
+-- ===== Step 1. Create the dataset =====
+CREATE SCHEMA IF NOT EXISTS shop_lab
+OPTIONS (location = 'US', default_table_expiration_days = 7);
+
+
+-- ===== Step 2. Make the practice data (run all of this together) =====
+CREATE TEMP FUNCTION u(name STRING, id INT64) AS (
+  MOD(ABS(FARM_FINGERPRINT(CONCAT(name, CAST(id AS STRING)))), 1000000) / 1000000
+);
+
+-- 5,000 customers. left_next_month is the answer we want to predict.
+CREATE OR REPLACE TABLE shop_lab.customers AS
+WITH base AS (
+  SELECT
+    id AS customer_id,
+    CASE WHEN u('seg', id) < 0.40 THEN 0 WHEN u('seg', id) < 0.75 THEN 1 ELSE 2 END AS seg,
+    1 + CAST(FLOOR(48 * u('mon', id)) AS INT64) AS months_active,
+    CAST(FLOOR(4 * POW(u('tic', id), 2)) AS INT64) AS support_tickets,
+    CAST(FLOOR(60 * POW(u('day', id), 1.5)) AS INT64) AS days_since_order
+  FROM UNNEST(GENERATE_ARRAY(1, 5000)) AS id
+)
+SELECT
+  customer_id,
+  months_active,
+  CAST(ROUND([12, 6, 2][OFFSET(seg)] + 4 * (u('ord', customer_id) - 0.5)) AS INT64) AS orders_90d,
+  CAST(ROUND([300, 900, 2500][OFFSET(seg)] * (0.8 + 0.4 * u('bas', customer_id))) AS INT64) AS avg_basket,
+  support_tickets,
+  days_since_order,
+  u('left', customer_id)
+    < 1 / (1 + EXP(3.6 - 0.06 * days_since_order - 0.9 * support_tickets + 0.02 * months_active))
+    AS left_next_month
+FROM base;
+
+-- 5,000 deliveries. minutes is the answer.
+CREATE OR REPLACE TABLE shop_lab.deliveries AS
+WITH base AS (
+  SELECT
+    id AS delivery_id,
+    ROUND(0.5 + 9.5 * u('km', id), 1) AS distance_km,
+    ROUND(0.5 + 14.5 * u('kg', id), 1) AS weight_kg,
+    9 + CAST(FLOOR(13 * u('hr', id)) AS INT64) AS hour_of_day,
+    u('rain', id) < 0.2 AS is_raining,
+    8 * (u('n1', id) + u('n2', id) + u('n3', id) - 1.5) AS noise
+  FROM UNNEST(GENERATE_ARRAY(1, 5000)) AS id
+)
+SELECT
+  * EXCEPT (noise),
+  ROUND(8 + 3.2 * distance_km + 0.4 * weight_kg
+    + IF(hour_of_day BETWEEN 18 AND 20, 9, 0) + IF(is_raining, 6, 0) + noise, 1) AS minutes
+FROM base;
+
+-- One row for each shop and day in 2026
+CREATE OR REPLACE TABLE shop_lab.daily_milk AS
+SELECT
+  day,
+  shop_id,
+  ROUND(
+    CASE shop_id WHEN 'adyar' THEN 220 WHEN 'padur' THEN 90 ELSE 150 END
+    * (1 + 0.0008 * EXTRACT(DAYOFYEAR FROM day))
+    * IF(EXTRACT(DAYOFWEEK FROM day) IN (1, 7), 1.3, 1.0)
+    * (0.94 + 0.12 * u(shop_id, UNIX_DATE(day))), 1) AS litres
+FROM UNNEST(GENERATE_DATE_ARRAY('2026-01-01', '2026-12-28')) AS day
+CROSS JOIN UNNEST(['adyar', 'padur', 'velachery']) AS shop_id;
+
+
+-- ===== Step 3. Check the data =====
+SELECT 'customers' AS table_name, COUNT(*) AS row_count, ROUND(AVG(IF(left_next_month, 1, 0)), 3) AS share_left
+FROM shop_lab.customers
+UNION ALL SELECT 'deliveries', COUNT(*), NULL FROM shop_lab.deliveries
+UNION ALL SELECT 'daily_milk', COUNT(*), NULL FROM shop_lab.daily_milk;
+
+
+-- ===== Step 4. Model 1: logistic regression =====
+CREATE OR REPLACE MODEL shop_lab.will_leave
+OPTIONS (
+  model_type = 'LOGISTIC_REG',
+  input_label_cols = ['left_next_month']
+) AS
+SELECT * EXCEPT (customer_id)
+FROM shop_lab.customers
+WHERE MOD(customer_id, 5) != 0;   -- learn from 4 of every 5 customers
+
+
+-- ===== Step 5. Predict for the hidden customers =====
+SELECT
+  customer_id,
+  predicted_left_next_month AS prediction,
+  (SELECT ROUND(p.prob, 2) FROM UNNEST(predicted_left_next_month_probs) AS p WHERE p.label) AS chance_of_leaving,
+  left_next_month AS what_happened
+FROM ML.PREDICT(
+  MODEL shop_lab.will_leave,
+  (SELECT * FROM shop_lab.customers WHERE MOD(customer_id, 5) = 0))
+ORDER BY chance_of_leaving DESC
+LIMIT 20;
+
+
+-- ===== Step 6. BREAK IT: linear regression for a yes or no question =====
+CREATE OR REPLACE MODEL shop_lab.will_leave_wrong
+OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['label']) AS
+SELECT * EXCEPT (customer_id, left_next_month), IF(left_next_month, 1, 0) AS label
+FROM shop_lab.customers
+WHERE MOD(customer_id, 5) != 0;
+
+
+-- ===== Step 7. See the impossible answers =====
+SELECT
+  ROUND(MIN(predicted_label), 2) AS lowest,
+  ROUND(MAX(predicted_label), 2) AS highest,
+  COUNTIF(predicted_label < 0) AS below_zero
+FROM ML.PREDICT(
+  MODEL shop_lab.will_leave_wrong,
+  (SELECT * FROM shop_lab.customers WHERE MOD(customer_id, 5) = 0));
+
+
+-- ===== Step 8. Accuracy, precision and recall at three cutoffs =====
+WITH test AS (
+  SELECT
+    left_next_month AS actual,
+    (SELECT p.prob FROM UNNEST(predicted_left_next_month_probs) AS p WHERE p.label) AS chance
+  FROM ML.PREDICT(
+    MODEL shop_lab.will_leave,
+    (SELECT * FROM shop_lab.customers WHERE MOD(customer_id, 5) = 0))
+)
+SELECT
+  cutoff,
+  ROUND(AVG(IF((chance >= cutoff) = actual, 1, 0)), 2) AS accuracy,
+  ROUND(SAFE_DIVIDE(COUNTIF(chance >= cutoff AND actual), COUNTIF(chance >= cutoff)), 2) AS precision_score,
+  ROUND(SAFE_DIVIDE(COUNTIF(chance >= cutoff AND actual), COUNTIF(actual)), 2) AS recall_score
+FROM test
+CROSS JOIN UNNEST([0.5, 0.25, 1.1]) AS cutoff
+GROUP BY cutoff
+ORDER BY cutoff;
+
+
+-- ===== Step 9. Model 2: linear regression with TRANSFORM =====
+CREATE OR REPLACE MODEL shop_lab.delivery_minutes
+TRANSFORM (
+  distance_km,
+  weight_kg,
+  is_raining,
+  ML.BUCKETIZE(hour_of_day, [12, 15, 18, 21]) AS time_of_day,
+  minutes
+)
+OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['minutes']) AS
+SELECT * EXCEPT (delivery_id)
+FROM shop_lab.deliveries
+WHERE MOD(delivery_id, 5) != 0;
+
+
+-- ===== Step 10. How wrong is it? =====
+SELECT ROUND(mean_absolute_error, 1) AS minutes_off_on_average, ROUND(r2_score, 2) AS r2
+FROM ML.EVALUATE(
+  MODEL shop_lab.delivery_minutes,
+  (SELECT * FROM shop_lab.deliveries WHERE MOD(delivery_id, 5) = 0));
+
+
+-- ===== Step 11. Same trip, 11 am and 7 pm =====
+SELECT hour_of_day, ROUND(predicted_minutes, 1) AS predicted_minutes
+FROM ML.PREDICT(
+  MODEL shop_lab.delivery_minutes,
+  (SELECT 5.0 AS distance_km, 4.0 AS weight_kg, FALSE AS is_raining, hour_of_day
+   FROM UNNEST([11, 19]) AS hour_of_day));
+
+
+-- ===== Step 12. Model 3: k-means =====
+CREATE OR REPLACE MODEL shop_lab.shopper_groups
+OPTIONS (model_type = 'KMEANS', num_clusters = 3, standardize_features = TRUE) AS
+SELECT orders_90d, avg_basket
+FROM shop_lab.customers;
+
+
+-- ===== Step 13. Describe the groups =====
+SELECT
+  CENTROID_ID AS shopper_group,
+  COUNT(*) AS customers,
+  ROUND(AVG(orders_90d), 1) AS avg_orders,
+  ROUND(AVG(avg_basket)) AS avg_basket
+FROM ML.PREDICT(MODEL shop_lab.shopper_groups, TABLE shop_lab.customers)
+GROUP BY shopper_group
+ORDER BY avg_basket;
+
+
+-- ===== Step 14. Model 4: ARIMA_PLUS, one forecast for each shop =====
+CREATE OR REPLACE MODEL shop_lab.milk_by_shop
+OPTIONS (
+  model_type = 'ARIMA_PLUS',
+  time_series_timestamp_col = 'day',
+  time_series_data_col = 'litres',
+  time_series_id_col = 'shop_id'
+) AS
+SELECT day, shop_id, litres
+FROM shop_lab.daily_milk
+WHERE day <= '2026-12-14';   -- hide the last two weeks from the model
+
+
+-- ===== Step 15. Forecast against real sales =====
+SELECT
+  f.shop_id,
+  DATE(f.forecast_timestamp) AS day,
+  ROUND(f.forecast_value) AS forecast,
+  a.litres AS actual
+FROM ML.FORECAST(MODEL shop_lab.milk_by_shop, STRUCT(7 AS horizon, 0.9 AS confidence_level)) AS f
+JOIN shop_lab.daily_milk AS a
+  ON a.shop_id = f.shop_id AND a.day = DATE(f.forecast_timestamp)
+ORDER BY f.shop_id, day;
+
+
+-- ===== Step 16. BREAK IT: leave out the shop column. It gives no error =====
+CREATE OR REPLACE MODEL shop_lab.milk_total
+OPTIONS (
+  model_type = 'ARIMA_PLUS',
+  time_series_timestamp_col = 'day',
+  time_series_data_col = 'litres'
+) AS
+SELECT day, litres
+FROM shop_lab.daily_milk
+WHERE day <= '2026-12-14';
+
+
+-- ===== Step 17. See the problem: the forecast is close to the average, not the total =====
+SELECT
+  DATE(f.forecast_timestamp) AS day,
+  ROUND(ANY_VALUE(f.forecast_value)) AS forecast,
+  ROUND(SUM(a.litres)) AS real_total,
+  ROUND(AVG(a.litres)) AS real_average
+FROM ML.FORECAST(MODEL shop_lab.milk_total, STRUCT(7 AS horizon, 0.9 AS confidence_level)) AS f
+JOIN shop_lab.daily_milk AS a ON a.day = DATE(f.forecast_timestamp)
+GROUP BY day
+ORDER BY day;
+
+
+-- ===== Step 18. CLEAN UP: deletes the dataset and everything inside it =====
+DROP SCHEMA IF EXISTS shop_lab CASCADE;
